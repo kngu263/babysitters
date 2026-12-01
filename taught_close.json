@@ -1,0 +1,8 @@
+{
+ "CLOSE_GRIP_TOOL": [
+  -0.047958203863797136,
+  0.06105871069436127
+ ],
+ "GRASP_TCP_Z": 0.014720974650793358,
+ "note": "mean of the grasps taught at 0 deg (90 mm ring) and -30 deg (107 mm ring), 2026-12-01"
+}

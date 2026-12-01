@@ -46,12 +46,21 @@ def _parse(raw):
 
 
 def find_port():
-    """Best guess at the SF10's port: USB cable first, then USB-UART adapter, then Jetson UART."""
+    """Best guess at the SF10's port.
+
+    Linux: USB cable first, then USB-UART adapter, then Jetson UART.
+    Windows / macOS: the first USB serial port (e.g. COM7).
+    """
     for pattern in ("/dev/ttyACM*", "/dev/ttyUSB*", "/dev/ttyTHS1"):
         ports = sorted(glob.glob(pattern))
         if ports:
             return ports[0]
-    return None
+    try:
+        from serial.tools import list_ports
+    except ImportError:
+        return None
+    usb = sorted(p.device for p in list_ports.comports() if "USB" in (p.hwid or ""))
+    return usb[0] if usb else None
 
 
 class SF10(object):
@@ -72,11 +81,18 @@ class SF10(object):
             self.port = find_port()
             if self.port is None:
                 raise RuntimeError("No serial port found - is the SF10 plugged in?")
-        if self.mode == "auto":
-            self.mode = "stream" if "ACM" in self.port else "poll"
         self._ser = serial.Serial(self.port, self.baud, bytesize=8, parity="N",
                                   stopbits=1, timeout=0.1)
         time.sleep(0.1)  # let the port settle after opening
+        if self.mode == "auto":
+            # Listen first, never write: if readings arrive unprompted the SF10 is
+            # streaming (micro-USB - writing there can open its menu), else poll it.
+            self._ser.reset_input_buffer()
+            end = time.monotonic() + 0.3
+            got = b""
+            while time.monotonic() < end and not got:
+                got = self._ser.read(64)
+            self.mode = "stream" if got else "poll"
 
     def get_distance(self, timeout=1.0):
         """Return the current distance in metres, or None if none arrives within `timeout` s."""
@@ -123,9 +139,9 @@ _default = None
 def get_distance(port=None, baud=115200, mode="auto", timeout=1.0):
     """Return the SF10 distance in metres (float), or None if no reading.
 
-    port:  None = auto-detect, or e.g. "/dev/ttyACM0", "/dev/ttyUSB0", "/dev/ttyTHS1"
+    port:  None = auto-detect, or e.g. "/dev/ttyACM0", "/dev/ttyUSB0", "/dev/ttyTHS1", "COM7"
     baud:  115200 for micro-USB; must match the SF10 menu setting on the serial connector
-    mode:  "auto", "stream" (micro-USB) or "poll" (serial connector)
+    mode:  "auto" (listen, then decide), "stream" (micro-USB) or "poll" (serial connector)
     """
     global _default
     if _default is None or (port is not None and port != _default.port):

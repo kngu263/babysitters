@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ring detector / YOLO output
+runs/
+pole_fail.png
+close_fail.png
+stack_run.log
+handeye_old_*.json

@@ -1,0 +1,7 @@
+# Tested versions (Python 3.12, Ubuntu laptop). pip install -r requirements.txt
+numpy
+opencv-python        # live view in realsensetest.py needs the GUI build, not -headless
+pyserial==3.5        # SF10
+pyrealsense2==2.59.2.11152   # RealSense D435 (Jetson: build librealsense from source)
+ur_rtde==1.6.6       # UR5 control (Jetson: may need building from source)
+mujoco==4.0.1        # simulation only (sim_env.py, test_stack.py, stack.py --sim); needs Python 3.8+

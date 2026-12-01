@@ -5,7 +5,7 @@ import time
 
 from sf10 import get_distance, close
 
-PORT = "COM3"      # Windows COM port (None = auto-detect on Linux/Jetson)
+PORT = None       # None = auto-detect (Linux, Jetson and Windows), or e.g. "COM7"
 MODE = "stream"    # "stream" for micro-USB, "poll" for the main serial connector
 INTERVAL = 0.03125     # seconds between readings
 
