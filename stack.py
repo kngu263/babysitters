@@ -16,6 +16,7 @@ import argparse
 import json
 import math
 import os
+import sys
 import time
 
 import cv2
@@ -43,6 +44,8 @@ RING_B0 = (0.0229, -0.0061)
 RING_SCALE = -0.0609
 RING_CENTRE = (0.080, -0.511)      # HOME camera position (base x, y)
 CLOSE_H = 0.25                     # m, camera height above the ring for the close-up view
+RECENTRE_PX = 15                   # close view: hole further than this from the image centre ->
+RECENTRE_TRIES = 2                 # move the camera over it and measure again (at most this often)
 # CLOSE_GRIP_TOOL: grasp TCP minus the close-view TCP, in the tool frame, when the ring's hole
 # is exactly on the camera axis.  Start value = camera offset + GRASP_TOOL; --teach-grasp
 # refines it (taught_close.json) and it is then a constant for every ring and table spot.
@@ -54,6 +57,10 @@ GRIPPER_REACH = 0.03     # m the gripper extends beyond the TCP point (away from
 FINGER_HALF_W = 0.015    # m half width of the strip the fingers/gripper cover
 OBSTACLE_H = 0.010       # m above the table: taller than this in the gripper's path = blocked
 SIDE_CLEAR = 0.012       # m clearance wanted between that strip and other rings / the pole disc
+MAX_TURN = 30            # deg; largest wrist turn for a grasp.  The taught grasp offset (0 and -30 deg)
+                         # misses by ~3 mm at -45/-60 deg (grasp_check, 2026-12-01); raise this after
+                         # re-teaching the grasp.  If no side within +-MAX_TURN is clear, the clearest
+                         # one is used (the force-guarded descent still stops on contact).
 SMALL_RING_D = 0.075     # m; rings smaller than this (the pink one) ...
 SMALL_DROP_CLEAR = 0.025 # ... are released with their bottom this far above the measured pole tip
 DROP_H = 0.1524          # m (6 in): ring bottom above the pole base when it is dropped
@@ -580,8 +587,9 @@ def scan(robot, need, log, ids):
             robot.home_view = (depth, intr, robot.pose())   # height map for choose_side
         rings, partial = look_for_rings(robot, bgr, depth, intr, ids)
         p = look_for_pole(robot, bgr, depth, intr)
-        if k == 0 and p is not None:
-            robot.stack_before = stack_top_z(robot, depth, intr, p, 0.055)   # for the VERIFY step
+        if p is not None and pole is None:   # first view that sees the pole: VERIFY uses this view
+            p["view"] = (dx, dy)
+            robot.stack_before = stack_top_z(robot, depth, intr, p, 0.055)
         junk = [r for r in rings if not (RING_D_RANGE[0] <= r["d"] <= RING_D_RANGE[1])
                 or r["xyz"][2] < ON_TABLE_MIN_Z]
         for r in junk:                       # impossible size / far below the table: bad detection
@@ -656,7 +664,7 @@ def choose_side(robot, ring, obstacles, log=None):
     best = None
     for k in range(0, 13):
         for deg in ((0,) if k == 0 else (15 * k, -15 * k)):
-            if abs(deg) > 180:
+            if abs(deg) > MAX_TURN:
                 continue
             off = grasp_offset(robot, turn_z(base, deg))[:2]
             reach = np.linalg.norm(off) + GRIPPER_REACH
@@ -697,41 +705,78 @@ def _close_up_grasp(robot, ring, rot, grasp_rot, log):
     return the grasp TCP: close-view TCP + R @ (hole offset from the camera axis + CLOSE_GRIP_TOOL).
     Same geometry for every ring, so calibration errors are one constant (taught)."""
     R = pose_to_T([0, 0, 0] + list(rot))[:3, :3]
-    cam_b = R @ robot.T_tcp_cam[:3, 3]                           # camera position relative to the TCP
+    cam = robot.T_tcp_cam[:3, 3]
+    cam_b = R @ cam                                              # camera position relative to the TCP
     x, y, z = ring["xyz"]
-    robot.move_l([x - cam_b[0], y - cam_b[1], z + CLOSE_H - cam_b[2]] + list(rot))
-    view = robot.pose()
-    bgr, depth, intr = robot.capture()
-    fx, fy, cx, cy = intr
-    best = None
-    for r in rs.find_rings(bgr)[0]:
-        if r["color"] != ring["color"] or r["partial"]:
-            continue
+    view_z = z + CLOSE_H - cam_b[2]
+    robot.move_l([x - cam_b[0], y - cam_b[1], view_z] + list(rot))
+    # Measure, and if the hole is far from the image centre move the camera over it and measure
+    # again: pixel->mm conversion errors (depth scale, camera rotation) grow with the offset, so
+    # the final measurement is made with the hole (almost) on the camera axis.
+    first_px = None
+    for attempt in range(1 + RECENTRE_TRIES):
+        view = robot.pose()
+        bgr, depth, intr = robot.capture()
+        fx, fy, cx, cy = intr
+        best = None
+        for r in rs.find_rings(bgr)[0]:
+            if r["color"] != ring["color"] or r["partial"]:
+                continue
+            u, v = r["ei"][0]
+            dpx = math.hypot(u - cx, v - cy)
+            if best is None or dpx < best[0]:
+                best = (dpx, r)
+        if best is None or best[0] > 150:
+            log("  close view: %s not found near the image centre (saved close_fail.png)" % ring["id"])
+            cv2.imwrite("close_fail.png", bgr)
+            return None
+        r = best[1]
+        p = rs.ring_pose(r, depth, intr)
+        zc = p["depth"] if p is not None else CLOSE_H
         u, v = r["ei"][0]
-        dpx = math.hypot(u - cx, v - cy)
-        if best is None or dpx < best[0]:
-            best = (dpx, r)
-    if best is None or best[0] > 150:
-        log("  close view: %s not found near the image centre (saved close_fail.png)" % ring["id"])
-        cv2.imwrite("close_fail.png", bgr)
-        return None
-    r = best[1]
-    p = rs.ring_pose(r, depth, intr)
-    zc = p["depth"] if p is not None else CLOSE_H
-    u, v = r["ei"][0]
-    o_cam = np.array([(u - cx) * zc / fx, (v - cy) * zc / fy, 0.0])
-    o_tool = robot.T_tcp_cam[:3, :3] @ o_cam                     # camera axis -> hole, tool frame
+        o_cam = np.array([(u - cx) * zc / fx, (v - cy) * zc / fy, 0.0])
+        o_tool = robot.T_tcp_cam[:3, :3] @ o_cam                 # camera axis -> hole, tool frame
+        hole = np.array(view[:3]) + R @ np.array([cam[0] + o_tool[0], cam[1] + o_tool[1], 0.0])
+        if first_px is None:
+            first_px = best[0]
+        if best[0] <= RECENTRE_PX or attempt == RECENTRE_TRIES:
+            break
+        robot.move_l([hole[0] - cam_b[0], hole[1] - cam_b[1], view_z] + list(rot))   # camera over the hole
+    save_close_view(bgr, r, (cx, cy), ring["id"], rot is grasp_rot)
     # hole on the camera axis + offset (view frame), then the taught grip offset in the GRASP's
     # frame (identical to the taught case when the view and grasp turns are the same)
-    cam = robot.T_tcp_cam[:3, 3]
     Rg = pose_to_T([0, 0, 0] + list(grasp_rot))[:3, :3]
-    hole = np.array(view[:3]) + R @ np.array([cam[0] + o_tool[0], cam[1] + o_tool[1], 0.0])
     g = hole + Rg @ np.array([robot.close_grip[0] - cam[0], robot.close_grip[1] - cam[1], 0.0])
     g[2] = robot.grasp_tcp_z if robot.grasp_tcp_z is not None else z + grasp_offset(robot, rot)[2]
-    log("  close view: hole %.0f px off centre, ring %.0f mm off the HOME estimate" % (
-        best[0], 1000 * np.linalg.norm(np.array(view[:2]) + (R @ (robot.T_tcp_cam[:3, 3] + o_tool))[:2] - [x, y])))
+    log("  close view: hole %.0f px off centre%s, ring %.0f mm off the HOME estimate" % (
+        first_px, "" if attempt == 0 else " -> %.0f px after re-centring" % best[0],
+        1000 * np.linalg.norm(hole[:2] - [x, y])))
     robot.close_view_ctx = (np.array(view[:3]), R, o_tool)       # for --teach-grasp (same-turn case)
     return g
+
+
+CLOSE_DIR = "close_views"   # every grasp close-up is saved here (for debugging misses)
+
+
+def save_close_view(bgr, r, centre, ring_id, same_turn):
+    """Save the close-up with the detected hole (cyan), its centre and the image centre."""
+    try:
+        if not os.path.isdir(CLOSE_DIR):
+            os.makedirs(CLOSE_DIR)
+        out = bgr.copy()
+        cv2.drawContours(out, [r["outer"]], -1, (0, 255, 0), 1)
+        cv2.ellipse(out, r["ei"], (255, 255, 0), 1)
+        hu, hv = int(round(r["ei"][0][0])), int(round(r["ei"][0][1]))
+        cv2.drawMarker(out, (hu, hv), (255, 255, 0), cv2.MARKER_CROSS, 14, 1)
+        cv2.drawMarker(out, (int(centre[0]), int(centre[1])), (0, 0, 255), cv2.MARKER_TILTED_CROSS, 10, 1)
+        txt = "%s  hole %.1fx%.1f px%s" % (ring_id, r["ei"][1][0], r["ei"][1][1],
+                                           "" if same_turn else "  (wrist straight retry)")
+        cv2.putText(out, txt, (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3)
+        cv2.putText(out, txt, (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        name = "%s_%s.png" % (time.strftime("%Y%m%d_%H%M%S"), ring_id.replace(" ", "_"))
+        cv2.imwrite(os.path.join(CLOSE_DIR, name), out)
+    except Exception as e:                       # never stop the robot for a debug image
+        print("warning: could not save close view: %s" % e)
 
 
 def close_up_pole(robot, pole, rot, log):
@@ -819,6 +864,7 @@ def pick_place(robot, ring, pole, n_placed, log, ids, others=()):
         if abs(d - want) > SF10_TOL:
             raise Abort("SF10 reads %.3f m, expected %.3f m: check hand-eye calibration / --sf10-dz" % (d, want))
     robot.open_gripper()
+    log("  grasp target %s (wrist turn %+d deg)" % (np.round(grasp, 4).tolist(), turn))
     robot.move_l(list(grasp + [0, 0, 0.04]) + rot)               # 4 cm above, fingers open
     if robot.teach_grasp:
         robot.teach_grasp_pose(grasp, rot, log)                  # user puts it in the grasp; learn it
@@ -862,6 +908,7 @@ def pick_place(robot, ring, pole, n_placed, log, ids, others=()):
 def run(robot, n_rings, log=print):
     placed, fails, ignored, skipped = [], {}, set(), []
     status = None
+    last_top = None          # stack top measured after the last verified placement
     ids = rs.RingIds()
     try:
         if hasattr(robot, "go_home_joints"):
@@ -892,6 +939,12 @@ def run(robot, n_rings, log=print):
             robot.home()
             if res == "ok":                                      # VERIFY
                 before = getattr(robot, "stack_before", None)
+                vdx, vdy = pole.get("view", (0, 0))
+                if vdx or vdy:   # pole not seen from HOME: verify from the view that saw it, so its
+                    q = list(robot.look)                         # pixel position / mask are valid
+                    q[0] += vdx
+                    q[1] += vdy
+                    robot.move_l(q)
                 if robot.drop_h is not None:
                     time.sleep(1.0)                              # a dropped ring settles first
                 bgr, depth, intr = robot.capture()
@@ -899,16 +952,27 @@ def run(robot, n_rings, log=print):
                 top = stack_top_z(robot, depth, intr, p2, 0.055) if p2 else None
                 if top is None:   # can't count the stack: the next drop height would be a guess
                     raise Abort("cannot see the stack to verify the placement")
-                if before is not None and robot.drop_h is not None:
+                if robot.drop_h is not None and before is None:
+                    # real cell, but the HOME photo did not measure the stack (pole not found in
+                    # the first view): compare with the last verified stack top instead.  Never
+                    # fall back to an absolute height - camera heights are off by ~1 cm.
+                    before = last_top if last_top is not None else pole["base_z"]
+                    log("  stack height before this drop not measured; comparing with the %s" % (
+                        "last verified stack top" if last_top is not None else "pole base"))
+                if robot.drop_h is not None:
                     # real cell: the stack must have grown by about one ring (camera heights are
                     # biased by a cm or more, differences are not)
-                    rise = top - before
                     want = before + RING_T
-                    bad_hi, bad_lo = rise > RING_T * 2.5, rise < RING_T * 0.4
+
+                    def judge(t):
+                        return t - before > RING_T * 2.5, t - before < RING_T * 0.4
                 else:
                     want = (robot.stack_ref + RING_T * len(placed) if robot.stack_ref is not None
                             else pole["base_z"] + RING_T * (len(placed) + 1))
-                    bad_hi, bad_lo = top > want + SEAT_TOL, top < want - SEAT_TOL
+
+                    def judge(t):
+                        return t > want + SEAT_TOL, t < want - SEAT_TOL
+                bad_hi, bad_lo = judge(top)
                 for _ in range(3):              # "too high" is often a ring still settling or a hand
                     if not bad_hi or robot.drop_h is None:
                         break
@@ -917,14 +981,16 @@ def run(robot, n_rings, log=print):
                     t2 = stack_top_z(robot, depth, intr, p2, 0.055)
                     if t2 is not None:
                         top = t2
-                        bad_hi = top - before > RING_T * 2.5 if before is not None else bad_hi
-                        bad_lo = top - before < RING_T * 0.4 if before is not None else bad_lo
+                        bad_hi, bad_lo = judge(top)
+                if vdx or vdy:
+                    robot.home()                                 # the next scan starts at HOME
                 if bad_hi:
                     raise Abort("ring jammed above the stack (top %.3f, expected ~%.3f)" % (top, want))
                 elif bad_lo:
                     res = "missed_pole"
                 else:
                     placed.append(ring["id"])
+                    last_top = top
                     log("  placed %s (stack top %.3f)" % (ring["id"], top))
                     continue
             log("  %s -> retry" % res)
@@ -968,10 +1034,15 @@ def main():
     SPEED, SLOW, ACCEL = a.speed, min(a.slow, a.speed), a.accel
     lines = []
 
+    logf = open("stack_run.log", "a")
+    logf.write("\n==== %s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), " ".join(sys.argv)))
+
     def log(s):
         print(s)
         lines.append(s)
         del lines[:-4]
+        logf.write("%s %s\n" % (time.strftime("%H:%M:%S"), s))
+        logf.flush()
     if a.sim:
         from sim_env import SimRobot
         robot = SimRobot()
@@ -999,10 +1070,12 @@ def main():
             robot.stop()
             return
     try:
-        print(run(robot, a.rings, log))
+        res = run(robot, a.rings, log)
+        log("result: %s" % res)
     finally:
         if hasattr(robot, "stop"):
             robot.stop()
+        logf.close()
 
 
 if __name__ == "__main__":

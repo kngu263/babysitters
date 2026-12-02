@@ -42,7 +42,7 @@ The robot is at **192.168.56.100** (Settings → System → Network on the penda
 ## 2. Setting up the table
 
 - **Pole** (red base disc): fully visible from the HOME camera view — not under the gripper or near the image edge.
-- **Rings**: flat on the table, **a few cm apart**, not touching each other, at least **6 cm from the pole**, all inside the camera view from HOME.
+- **Rings**: flat on the table, not touching each other, at least **6 cm from the pole**, all inside the camera view from HOME. Leave about **8 cm of clear table on at least one side** of each ring: the wrist turns at most 30° to come in from a free side, so crowded rings make the gripper land close to a neighbour.
 - Keep red things (other than the pole), green objects, cables and hands out of the area while it runs.
 - Run `python realsensetest.py` to see what the camera sees (q to quit) — every ring should get an outline.
 
@@ -73,6 +73,8 @@ Useful options:
 | `--sim` | run on the MuJoCo simulation instead of the robot |
 
 **Stopping:** press **Ctrl+C** in the terminal (the arm ramps down), or use the pendant's pause/e-stop. Avoid closing the terminal while the arm moves.
+
+**After a run:** everything it printed is appended to `stack_run.log`, and the close-up photo of every grasp (hole outlined) is saved in `close_views/`. Send these when reporting a problem.
 
 ---
 
@@ -116,7 +118,8 @@ If teach mode does not let you move the arm, switch to Local, freedrive to the r
 | `Please enable remote control on the robot!` | pendant is in Local mode — switch to Remote Control |
 | `Failed to start control script` | a popup or paused program on the pendant: acknowledge it / press Stop, then retry |
 | Protective stop **C204** / **C153** right after a move starts | arm near full stretch (elbow straight) — use the fixed HOME, keep targets within reach |
-| `contact (… N) … finger hit something` | a finger landed on a ring or obstacle; spread the rings out, or re-teach the grasp (§5) |
+| `contact (… N) … finger hit something` | a finger landed on a ring or obstacle. ~17 mm above target = on the ring's own rim (grasp offset): check `close_views/` for that ring, then re-teach the grasp (§5). Otherwise spread the rings out |
+| `no fully clear side for … at 30 deg` | rings too close together for the ±30° wrist-turn limit — space them out (~8 cm free on one side) |
 | Gripper answers `?` / `not responding` | gripper not activated (§1, Installation → URCaps → Gripper) |
 | `close view: … not found` | ring touching another same-colour ring or the stack — move it apart |
 | `pole not found` | pole hidden or at the image edge from HOME — move it into view |
@@ -134,6 +137,7 @@ If teach mode does not let you move the arm, switch to Local, freedrive to the r
 | `realsensetest.py` | ring detector (colour + depth); run alone for a live view |
 | `robot_pick.py` | pose maths and the RealSense camera class (keeps streaming, live viewer) |
 | `pole_tune.py` | click the pole to tune its colour range |
+| `grasp_check.py` | no-contact check of the camera geometry: hovers over one ring at several wrist turns (`python grasp_check.py --ip 192.168.56.100`) |
 | `sf10.py`, `Main.py`, `testing_SF.py` | SF10 laser altimeter driver and examples (`python sf10.py` prints readings) |
 | `sim_env.py`, `test_stack.py` | MuJoCo simulation and edge-case tests: `python test_stack.py` |
 | `handeye.json`, `taught_close.json`, `taught_place.json` | this cell's calibration and taught grasp/drop |
